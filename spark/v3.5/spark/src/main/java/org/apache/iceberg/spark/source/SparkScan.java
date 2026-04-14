@@ -194,10 +194,14 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
     Map<NamedReference, ColumnStatistics> colStatsMap = Collections.emptyMap();
     if (readConf.reportColumnStats() && cboEnabled) {
       colStatsMap = Maps.newHashMap();
-      List<StatisticsFile> files = table.statisticsFiles();
-      if (!files.isEmpty()) {
-        List<BlobMetadata> metadataList = (files.get(0)).blobMetadata();
 
+      // Step 1: Extract NDV from Puffin statistics files (existing logic)
+      Map<Integer, Long> ndvByFieldId = Maps.newHashMap();
+      List<StatisticsFile> files = table.statisticsFiles();
+      Optional<StatisticsFile> file =
+          files.stream().filter(f -> f.snapshotId() == snapshot.snapshotId()).findFirst();
+      if (file.isPresent()) {
+        List<BlobMetadata> metadataList = file.get().blobMetadata();
         Map<Integer, List<BlobMetadata>> groupedByField =
             metadataList.stream()
                 .collect(
@@ -205,28 +209,48 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
                         metadata -> metadata.fields().get(0), Collectors.toList()));
 
         for (Map.Entry<Integer, List<BlobMetadata>> entry : groupedByField.entrySet()) {
-          String colName = table.schema().findColumnName(entry.getKey());
-          NamedReference ref = FieldReference.column(colName);
-          Long ndv = null;
-
           for (BlobMetadata blobMetadata : entry.getValue()) {
             if (blobMetadata
                 .type()
-                .equals(org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1)) {
+                .equals(
+                    org.apache.iceberg.puffin.StandardBlobTypes
+                        .APACHE_DATASKETCHES_THETA_V1)) {
               String ndvStr = blobMetadata.properties().get(NDV_KEY);
               if (!Strings.isNullOrEmpty(ndvStr)) {
-                ndv = Long.parseLong(ndvStr);
-              } else {
-                LOG.debug("{} is not set in BlobMetadata for column {}", NDV_KEY, colName);
+                ndvByFieldId.put(entry.getKey(), Long.parseLong(ndvStr));
               }
-            } else {
-              LOG.debug("Blob type {} is not supported yet", blobMetadata.type());
             }
           }
-          ColumnStatistics colStats =
-              new SparkColumnStatistics(ndv, null, null, null, null, null, null);
+        }
+      }
 
-          colStatsMap.put(ref, colStats);
+      // Step 2: Aggregate min/max/nullCount from manifest entries
+      Map<Integer, Object> minByFieldId = Maps.newHashMap();
+      Map<Integer, Object> maxByFieldId = Maps.newHashMap();
+      Map<Integer, Long> nullCountByFieldId = Maps.newHashMap();
+      try {
+        aggregateManifestStats(
+            snapshot, minByFieldId, maxByFieldId, nullCountByFieldId);
+      } catch (Exception e) {
+        LOG.debug("Failed to aggregate manifest stats for CBO", e);
+      }
+
+      // Step 3: Build column stats combining NDV + min/max/nullCount
+      Schema tableSchema = table.schema();
+      for (org.apache.iceberg.types.Types.NestedField field : tableSchema.columns()) {
+        int fieldId = field.fieldId();
+        String colName = field.name();
+        NamedReference ref = FieldReference.column(colName);
+
+        Long ndv = ndvByFieldId.get(fieldId);
+        Object min = minByFieldId.get(fieldId);
+        Object max = maxByFieldId.get(fieldId);
+        Long nullCount = nullCountByFieldId.get(fieldId);
+
+        // Only include if we have at least some stats
+        if (ndv != null || min != null || max != null || nullCount != null) {
+          colStatsMap.put(
+              ref, new SparkColumnStatistics(ndv, min, max, nullCount, null, null, null));
         }
       }
     }
@@ -246,6 +270,132 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
     long rowsCount = taskGroups().stream().mapToLong(ScanTaskGroup::estimatedRowsCount).sum();
     long sizeInBytes = SparkSchemaUtil.estimateSize(readSchema(), rowsCount);
     return new Stats(sizeInBytes, rowsCount, colStatsMap);
+  }
+
+  /**
+   * Aggregates min, max, and null count across all manifest entries for the current snapshot.
+   *
+   * <p>For each column, min is the minimum of all per-file lower bounds, max is the maximum of all
+   * per-file upper bounds, and null count is the sum of all per-file null value counts.
+   *
+   * <p>Values are converted to Spark-compatible types (e.g., ByteBuffer to appropriate Java
+   * objects) using the column's Iceberg type for proper comparison.
+   */
+  private void aggregateManifestStats(
+      Snapshot snapshot,
+      Map<Integer, Object> minByFieldId,
+      Map<Integer, Object> maxByFieldId,
+      Map<Integer, Long> nullCountByFieldId) {
+    Schema tableSchema = table.schema();
+
+    for (org.apache.iceberg.ManifestFile manifest : snapshot.dataManifests(table.io())) {
+      try (org.apache.iceberg.ManifestReader<org.apache.iceberg.DataFile> reader =
+          org.apache.iceberg.ManifestFiles.read(manifest, table.io())) {
+        for (org.apache.iceberg.DataFile dataFile : reader) {
+          // Null value counts
+          Map<Integer, Long> nullCounts = dataFile.nullValueCounts();
+          if (nullCounts != null) {
+            for (Map.Entry<Integer, Long> entry : nullCounts.entrySet()) {
+              nullCountByFieldId.merge(entry.getKey(), entry.getValue(), Long::sum);
+            }
+          }
+
+          // Lower bounds
+          Map<Integer, java.nio.ByteBuffer> lowerBounds = dataFile.lowerBounds();
+          if (lowerBounds != null) {
+            for (Map.Entry<Integer, java.nio.ByteBuffer> entry : lowerBounds.entrySet()) {
+              int fieldId = entry.getKey();
+              org.apache.iceberg.types.Types.NestedField field =
+                  tableSchema.findField(fieldId);
+              if (field == null) {
+                continue;
+              }
+              Object value =
+                  org.apache.iceberg.types.Conversions.fromByteBuffer(
+                      field.type(), entry.getValue());
+              Object sparkValue = toSparkValue(value, field.type());
+              if (sparkValue != null) {
+                minByFieldId.merge(
+                    fieldId,
+                    sparkValue,
+                    (a, b) -> compareValues(a, b) <= 0 ? a : b);
+              }
+            }
+          }
+
+          // Upper bounds
+          Map<Integer, java.nio.ByteBuffer> upperBounds = dataFile.upperBounds();
+          if (upperBounds != null) {
+            for (Map.Entry<Integer, java.nio.ByteBuffer> entry : upperBounds.entrySet()) {
+              int fieldId = entry.getKey();
+              org.apache.iceberg.types.Types.NestedField field =
+                  tableSchema.findField(fieldId);
+              if (field == null) {
+                continue;
+              }
+              Object value =
+                  org.apache.iceberg.types.Conversions.fromByteBuffer(
+                      field.type(), entry.getValue());
+              Object sparkValue = toSparkValue(value, field.type());
+              if (sparkValue != null) {
+                maxByFieldId.merge(
+                    fieldId,
+                    sparkValue,
+                    (a, b) -> compareValues(a, b) >= 0 ? a : b);
+              }
+            }
+          }
+        }
+      } catch (java.io.IOException e) {
+        LOG.debug("Failed to read manifest for column stats aggregation", e);
+      }
+    }
+  }
+
+  /**
+   * Converts an Iceberg value to a Spark-compatible value for column statistics. Spark's CBO
+   * expects Java types it can compare: Integer, Long, Float, Double, BigDecimal, String, etc.
+   */
+  @SuppressWarnings("unchecked")
+  private static Object toSparkValue(
+      Object value, org.apache.iceberg.types.Type icebergType) {
+    if (value == null) {
+      return null;
+    }
+    switch (icebergType.typeId()) {
+      case INTEGER:
+        return value;
+      case LONG:
+        return value;
+      case FLOAT:
+        return value;
+      case DOUBLE:
+        return value;
+      case DECIMAL:
+        return value;
+      case DATE:
+        // Iceberg stores dates as int (days since epoch), Spark expects the same
+        return value;
+      case TIMESTAMP:
+      case TIMESTAMP_NANO:
+        return value;
+      case STRING:
+        return value instanceof CharSequence ? value.toString() : value;
+      default:
+        // Skip complex types (binary, struct, list, map) for CBO
+        return null;
+    }
+  }
+
+  /**
+   * Compares two values of the same type for min/max aggregation. Both values must be Comparable.
+   */
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  private static int compareValues(Object a, Object b) {
+    if (a instanceof Comparable && b instanceof Comparable) {
+      return ((Comparable) a).compareTo(b);
+    }
+    return 0;
   }
 
   private long totalRecords(Snapshot snapshot) {
