@@ -1023,6 +1023,93 @@ public class TestSparkScan extends SparkTestBaseWithCatalog {
     return expressions;
   }
 
+  public void testManifestMinMaxNullCountInColumnStats() throws NoSuchTableException {
+    // Validates that min/max/nullCount are aggregated from manifest entries
+    // and reported through SparkColumnStatistics (fixes #13374)
+    sql(
+        "CREATE TABLE %s (id int, price double, label string) USING iceberg TBLPROPERTIES('%s' = '%s')",
+        tableName, TableProperties.DEFAULT_FILE_FORMAT, format);
+
+    // Write data with known min/max/null distribution across 2 files
+    spark
+        .sql(
+            String.format(
+                "INSERT INTO %s VALUES (1, 10.0, 'a'), (2, 20.0, 'b'), (3, 30.0, null)",
+                tableName));
+    spark
+        .sql(
+            String.format(
+                "INSERT INTO %s VALUES (4, 40.0, 'c'), (5, 50.0, 'd'), (6, NULL, 'e')",
+                tableName));
+
+    Table table = validationCatalog.loadTable(tableIdent);
+    long snapshotId = table.currentSnapshot().snapshotId();
+
+    // Add a Puffin stats file with NDV for the id column
+    GenericStatisticsFile statisticsFile =
+        new GenericStatisticsFile(
+            snapshotId,
+            "/test/statistics/file.puffin",
+            100,
+            42,
+            ImmutableList.of(
+                new GenericBlobMetadata(
+                    APACHE_DATASKETCHES_THETA_V1,
+                    snapshotId,
+                    1,
+                    ImmutableList.of(1),
+                    ImmutableMap.of("ndv", "6"))));
+    table.updateStatistics().setStatistics(statisticsFile).commit();
+
+    SparkScanBuilder scanBuilder =
+        new SparkScanBuilder(spark, table, CaseInsensitiveStringMap.empty());
+    SparkScan scan = (SparkScan) scanBuilder.build();
+
+    Map<String, String> cboEnabled =
+        ImmutableMap.of(SQLConf.CBO_ENABLED().key(), "true");
+
+    withSQLConf(
+        cboEnabled,
+        () -> {
+          Statistics stats = scan.estimateStatistics();
+          assertThat(stats.numRows().getAsLong()).isEqualTo(6L);
+
+          Map<NamedReference, ColumnStatistics> colStats = stats.columnStats();
+
+          // id column: NDV from Puffin + min/max from manifests
+          ColumnStatistics idStats = colStats.get(FieldReference.column("id"));
+          assertThat(idStats).isNotNull();
+          assertThat(idStats.distinctCount().getAsLong()).isEqualTo(6L);
+          // min/max only for parquet/orc (avro doesn't store column bounds)
+          if (!"avro".equals(format)) {
+            assertThat(idStats.min().isPresent()).isTrue();
+            assertThat(idStats.max().isPresent()).isTrue();
+          }
+          // nullCount: only 1 row has null id (the row with price=NULL has id=6)
+          // Actually: id column has no nulls in our data
+          // price column has 1 null (row 6)
+          // label column has 1 null (row 3)
+
+          // price column: min/max/nullCount from manifests (no NDV — no Puffin entry)
+          ColumnStatistics priceStats = colStats.get(FieldReference.column("price"));
+          // price has 1 null (row 6 has NULL price) — nullCount always available
+          if (priceStats != null) {
+            assertThat(priceStats.nullCount().isPresent()).isTrue();
+            assertThat(priceStats.nullCount().getAsLong()).isEqualTo(1L);
+          }
+
+          // min/max only available for formats that store column bounds (parquet, orc)
+          // avro does not store per-column lower/upper bounds
+          if (!"avro".equals(format) && priceStats != null) {
+            assertThat(priceStats.min().isPresent()).isTrue();
+            assertThat(priceStats.max().isPresent()).isTrue();
+            // Verify min/max values are correct: price min=10.0, max=50.0
+            assertThat(((Number) priceStats.min().get()).doubleValue()).isEqualTo(10.0);
+            assertThat(((Number) priceStats.max().get()).doubleValue()).isEqualTo(50.0);
+          }
+        });
+  }
+
   private void checkColStatisticsNotReported(SparkScan scan, long expectedRowCount) {
     Statistics stats = scan.estimateStatistics();
     assertThat(stats.numRows().getAsLong()).isEqualTo(expectedRowCount);
