@@ -244,9 +244,7 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
           for (BlobMetadata blobMetadata : entry.getValue()) {
             if (blobMetadata
                 .type()
-                .equals(
-                    org.apache.iceberg.puffin.StandardBlobTypes
-                        .APACHE_DATASKETCHES_THETA_V1)) {
+                .equals(org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1)) {
               String ndvStr = blobMetadata.properties().get(NDV_KEY);
               if (!Strings.isNullOrEmpty(ndvStr)) {
                 ndvByFieldId.put(entry.getKey(), Long.parseLong(ndvStr));
@@ -302,9 +300,7 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
     return new Stats(sizeInBytes, rowsCount, colStatsMap);
   }
 
-  /**
-   * Aggregates min, max, and null count across all manifest entries for the current snapshot.
-   */
+  /** Aggregates min, max, and null count across all manifest entries for the current snapshot. */
   private void aggregateManifestStats(
       Snapshot snapshot,
       Map<Integer, Object> minByFieldId,
@@ -327,16 +323,14 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
           if (lowerBounds != null) {
             for (Map.Entry<Integer, java.nio.ByteBuffer> entry : lowerBounds.entrySet()) {
               int fieldId = entry.getKey();
-              org.apache.iceberg.types.Types.NestedField field =
-                  tableSchema.findField(fieldId);
+              org.apache.iceberg.types.Types.NestedField field = tableSchema.findField(fieldId);
               if (field == null) continue;
               Object value =
                   org.apache.iceberg.types.Conversions.fromByteBuffer(
                       field.type(), entry.getValue());
               Object sparkValue = toSparkValue(value, field.type());
               if (sparkValue != null) {
-                minByFieldId.merge(fieldId, sparkValue,
-                    (a, b) -> compareValues(a, b) <= 0 ? a : b);
+                minByFieldId.merge(fieldId, sparkValue, (a, b) -> compareValues(a, b) <= 0 ? a : b);
               }
             }
           }
@@ -345,16 +339,14 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
           if (upperBounds != null) {
             for (Map.Entry<Integer, java.nio.ByteBuffer> entry : upperBounds.entrySet()) {
               int fieldId = entry.getKey();
-              org.apache.iceberg.types.Types.NestedField field =
-                  tableSchema.findField(fieldId);
+              org.apache.iceberg.types.Types.NestedField field = tableSchema.findField(fieldId);
               if (field == null) continue;
               Object value =
                   org.apache.iceberg.types.Conversions.fromByteBuffer(
                       field.type(), entry.getValue());
               Object sparkValue = toSparkValue(value, field.type());
               if (sparkValue != null) {
-                maxByFieldId.merge(fieldId, sparkValue,
-                    (a, b) -> compareValues(a, b) >= 0 ? a : b);
+                maxByFieldId.merge(fieldId, sparkValue, (a, b) -> compareValues(a, b) >= 0 ? a : b);
               }
             }
           }
@@ -366,8 +358,7 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
   }
 
   @SuppressWarnings("unchecked")
-  private static Object toSparkValue(
-      Object value, org.apache.iceberg.types.Type icebergType) {
+  private static Object toSparkValue(Object value, org.apache.iceberg.types.Type icebergType) {
     if (value == null) return null;
     switch (icebergType.typeId()) {
       case INTEGER:
